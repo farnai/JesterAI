@@ -3,11 +3,17 @@ from typing import Dict, List, Optional
 
 
 class ConversationMemory(ABC):
-    """Abstract interface for storing and retrieving conversation history."""
+    """Abstract interface for storing and retrieving conversation history with ownership tracking."""
 
     @abstractmethod
-    def add_message(self, conversation_id: str, role: str, content: str) -> None:
-        """Appends a message to the conversation."""
+    def add_message(
+        self,
+        conversation_id: str,
+        role: str,
+        content: str,
+        user_id: Optional[str] = None,
+    ) -> None:
+        """Appends a message to the conversation and optionally binds the owner user_id."""
         pass
 
     @abstractmethod
@@ -24,3 +30,11 @@ class ConversationMemory(ABC):
     def list_conversations(self) -> List[str]:
         """Lists active conversation IDs."""
         pass
+
+    def bind_owner(self, conversation_id: str, user_id: str) -> bool:
+        """Binds a conversation to an owner user_id if unowned, or verifies matching ownership."""
+        return True
+
+    def get_owner(self, conversation_id: str) -> Optional[str]:
+        """Returns the owner user_id of a conversation if known."""
+        return None

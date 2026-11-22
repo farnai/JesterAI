@@ -1,13 +1,25 @@
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import Any, Dict, Optional
 from pydantic import BaseModel, Field
 
 
 class QuotaDecision(BaseModel):
     """Decision returned by the EntitlementService before LLM inference."""
     allowed: bool = Field(..., description="Whether the user is permitted to invoke the LLM")
-    remaining_free_questions: int = Field(..., description="Number of remaining free questions")
+    remaining_free_questions: int = Field(..., description="Number of remaining free/gift questions")
     is_subscribed: bool = Field(default=False, description="Whether the user has an active paid subscription")
+    gift_available: bool = Field(
+        default=False,
+        description="True when the initial 3 questions are exhausted and the one-time 5 gift can be claimed",
+    )
+    gift_claimed: bool = Field(
+        default=False,
+        description="True once the one-time 5 gift questions have been granted to this user",
+    )
+    gift_questions_amount: int = Field(
+        default=5,
+        description="Number of one-time gift questions (default 5)",
+    )
     rejection_code: Optional[str] = Field(default=None, description="Code if rejected (e.g. 'QUOTA_EXCEEDED')")
     rejection_message: Optional[str] = Field(default=None, description="Human-readable rejection explanation in Georgian")
 
@@ -15,8 +27,10 @@ class QuotaDecision(BaseModel):
 class EntitlementService(ABC):
     """Abstract gatekeeper protecting LLM inference resources.
     
-    The Main App is the canonical authority for billing and subscription logic.
-    JESTER checks access BEFORE any LLM call to guarantee ZERO unfunded inferences.
+    Enforces the 3 + 5 launch quota lifecycle:
+    - 3 initial free text questions.
+    - Once the initial 3 are exhausted, a one-time gift of 5 questions can be claimed.
+    - Supports idempotency keys and automatic refund/release on inference failures.
     """
 
     @abstractmethod
@@ -42,4 +56,20 @@ class EntitlementService(ABC):
     @abstractmethod
     async def consume_quota(self, user_id: str) -> None:
         """Records one consumed question turn (direct/legacy consumption)."""
+        pass
+
+    async def claim_gift(self, user_id: str) -> QuotaDecision:
+        """Grants the one-time 5 gift questions after the initial 3 questions are exhausted."""
+        return await self.check_access(user_id)
+
+    async def refund_quota(self, user_id: str) -> QuotaDecision:
+        """Refunds one committed question back to the user's quota."""
+        return await self.check_access(user_id)
+
+    def get_idempotent_response(self, user_id: str, idempotency_key: str) -> Optional[Dict[str, Any]]:
+        """Returns a cached response for a previously completed (user_id, idempotency_key) request."""
+        return None
+
+    def save_idempotent_response(self, user_id: str, idempotency_key: str, response_data: Dict[str, Any]) -> None:
+        """Stores a completed response for (user_id, idempotency_key) to prevent double-charging on retry."""
         pass

@@ -3,24 +3,35 @@ from .persona_manager import PersonaManager
 from llm_provider.base import LLMMessage
 
 
-# Sensitive attribute keys that should not be injected into the LLM context
+# Sensitive & private attribute keys that must NEVER be injected into the LLM context
 SENSITIVE_ATTRIBUTE_KEYWORDS = (
     "token", "secret", "password", "api_key", "apikey", "auth",
-    "credential", "session_id", "cookie", "private", "access_key",
+    "credential", "session_id", "cookie", "private", "access_key", "jwt",
+    "birth_date", "birthdate", "birth_time", "birthtime", "birth_timezone",
+    "latitude", "longitude", "coordinates", "astro_private", "houses",
+    "email", "phone", "ip_address",
 )
 
 
 class ContextBuilder:
     """Builds the full LLM prompt context by combining persona, sovereign attributes (UserContext),
-    few-shot examples, and conversation history.
+    few-shot examples, and conversation history while enforcing strict private context boundaries.
     """
 
-    def __init__(self, persona_manager: PersonaManager, max_history_messages: int = 20):
+    def __init__(
+        self,
+        persona_manager: PersonaManager,
+        max_history_messages: int = 20,
+        allow_private_birth_data: bool = False,
+    ):
         self.persona_manager = persona_manager
         self.max_history_messages = max_history_messages
+        self.allow_private_birth_data = allow_private_birth_data
 
     def format_sovereign_context(self, user_context: Any | None) -> str:
-        """Formats read-only user attributes from Main App into a courtly context block."""
+        """Formats read-only safe user attributes from Main App into a courtly context block.
+        Private birth records (birth_date, birth_time, latitude, longitude, astro_private) are excluded by default.
+        """
         if not user_context:
             return ""
 
@@ -33,10 +44,10 @@ class ContextBuilder:
 
         lines = []
         if name:
-            lines.append(f"- Name / Title: {name}")
+            lines.append(f"- Name / Title: {str(name).strip()[:100]}")
         if zodiac:
-            lines.append(f"- Zodiac Sign: {zodiac}")
-        if birth_date:
+            lines.append(f"- Zodiac Sign: {str(zodiac).strip()[:50]}")
+        if self.allow_private_birth_data and birth_date:
             lines.append(f"- Birth Date: {birth_date}")
         if daily_energy is not None:
             lines.append(f"- Daily Energy Score: {daily_energy} / 100")
@@ -45,7 +56,11 @@ class ContextBuilder:
                 k_str = str(k).lower().strip()
                 if any(kw in k_str for kw in SENSITIVE_ATTRIBUTE_KEYWORDS):
                     continue
+                if v is None:
+                    continue
                 v_str = str(v).strip()
+                if not v_str:
+                    continue
                 if len(v_str) > 200:
                     v_str = v_str[:197] + "..."
                 label = str(k).replace("_", " ").title()

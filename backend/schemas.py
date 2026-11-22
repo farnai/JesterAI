@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 class UserContext(BaseModel):
     """Ephemeral sovereign profile attributes supplied by the Main Application."""
     name: Optional[str] = Field(default=None, max_length=100, description="The user's display name or royal title")
-    birth_date: Optional[str] = Field(default=None, description="ISO format date YYYY-MM-DD")
+    birth_date: Optional[str] = Field(default=None, description="ISO format date YYYY-MM-DD (excluded from prompt by default)")
     zodiac: Optional[str] = Field(default=None, max_length=50, description="Astrological sign (e.g. ლომი, მშვილდოსანი)")
     daily_energy: Optional[int] = Field(default=None, ge=0, le=100, description="Daily vitality score 0-100")
     custom_attributes: Dict[str, Any] = Field(default_factory=dict, description="Safe forward-compatible metadata")
@@ -15,6 +15,8 @@ class UsageInfo(BaseModel):
     """Usage and performance metrics returned with the chat response."""
     remaining_free_questions: int = Field(..., description="Questions remaining before paywall")
     is_paid_user: bool = Field(default=False, description="Whether user has an active subscription")
+    gift_available: bool = Field(default=False, description="Whether the one-time 5 gift questions can be claimed")
+    gift_claimed: bool = Field(default=False, description="Whether the one-time 5 gift questions have been claimed")
     prompt_tokens: Optional[int] = Field(default=None, description="Prompt tokens evaluated")
     completion_tokens: Optional[int] = Field(default=None, description="Tokens generated")
     latency_ms: Optional[float] = Field(default=None, description="Inference latency in milliseconds")
@@ -26,6 +28,10 @@ class ChatRequest(BaseModel):
     conversation_id: Optional[str] = Field(
         default=None,
         description="Unique conversation session identifier. Generated automatically if omitted.",
+    )
+    idempotency_key: Optional[str] = Field(
+        default=None,
+        description="Optional idempotency key to prevent duplicate quota consumption on client retry.",
     )
     user_context: Optional[UserContext] = Field(
         default=None,
@@ -47,6 +53,9 @@ class QuotaExceededResponse(BaseModel):
     message: str
     user_id: str
     remaining_free_questions: int = 0
+    gift_available: bool = False
+    gift_claimed: bool = False
+    gift_questions_amount: int = 5
     upgrade_url: str = "/billing/plans"
 
 
@@ -56,6 +65,9 @@ class QuotaStatusResponse(BaseModel):
     remaining_free_questions: int
     is_paid_user: bool
     allowed: bool
+    gift_available: bool = False
+    gift_claimed: bool = False
+    gift_questions_amount: int = 5
 
 
 class MessageItem(BaseModel):

@@ -1,7 +1,8 @@
 import time
 import uuid
 from typing import Optional
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+import jwt
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 
 from .schemas import (
@@ -40,12 +41,18 @@ def create_api_router(
     quota_service: EntitlementService,
     api_key: Optional[str] = "",
     require_auth: bool = False,
+    jwt_secret: Optional[str] = "",
+    require_jwt: bool = False,
 ) -> APIRouter:
     # Fail fast at startup if authentication is required but no key is configured
     if require_auth and not (api_key and api_key.strip()):
         raise ValueError(
             "Security configuration error: require_auth=True requires a non-empty JESTER_API_KEY. "
             "Refusing to start in an insecure or misconfigured state."
+        )
+    if require_jwt and not (jwt_secret and jwt_secret.strip()):
+        raise ValueError(
+            "Security configuration error: require_jwt=True requires a non-empty jwt_secret."
         )
 
     router = APIRouter(prefix="/api")
@@ -68,13 +75,98 @@ def create_api_router(
         verify_auth(x_jester_api_key)
         return x_jester_api_key
 
+    def resolve_jwt_user(
+        authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    ) -> Optional[str]:
+        if not authorization:
+            if require_jwt:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={"error": "MISSING_JWT", "message": "საჭიროა მომხმარებლის JWT ტოკენი."},
+                )
+            return None
+
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"error": "INVALID_JWT", "message": "არასწორი Authorization Bearer ფორმატი."},
+            )
+
+        token = parts[1].strip()
+        secret = (jwt_secret or "").strip()
+        if not secret:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"error": "JWT_NOT_CONFIGURED", "message": "JWT ვერიფიკაციის გასაღები კონფიგურირებული არაა."},
+            )
+        try:
+            claims = jwt.decode(
+                token,
+                secret,
+                algorithms=["HS256", "RS256", "ES256"],
+                options={"verify_aud": False},
+            )
+        except jwt.PyJWTError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"error": "INVALID_JWT", "message": "არასწორი ან ვადაგასული JWT ტოკენი."},
+            )
+
+        sub = str(claims.get("sub") or claims.get("user_id") or "").strip()
+        if not sub:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"error": "INVALID_JWT_SUBJECT", "message": "JWT ტოკენი არ შეიცავს მომხმარებლის იდენტიფიკატორს (sub)."},
+            )
+        return sub
+
+    def enforce_user_identity(claimed_user_id: str, jwt_user_id: Optional[str]) -> str:
+        clean_claimed = (claimed_user_id or "").strip()
+        if jwt_user_id is not None:
+            if clean_claimed and clean_claimed != jwt_user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "error": "USER_IDENTITY_MISMATCH",
+                        "message": "მომხმარებლის იდენტობა არ ემთხვევა ვერიფიცირებულ JWT ტოკენს.",
+                    },
+                )
+            return jwt_user_id
+        return clean_claimed
+
+    def enforce_conversation_ownership(conversation_id: str, caller_user_id: Optional[str]) -> None:
+        owner_id = memory.get_owner(conversation_id)
+        if owner_id is None:
+            return
+        if caller_user_id is not None and caller_user_id != owner_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "CONVERSATION_OWNERSHIP_VIOLATION",
+                    "message": "სხვისი საუბრის ისტორიაზე წვდომა აკრძალულია.",
+                },
+            )
+        if require_jwt and caller_user_id != owner_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "CONVERSATION_OWNERSHIP_VIOLATION",
+                    "message": "საუბრის მფლობელობა ვერ დადასტურდა.",
+                },
+            )
+
     @router.post(
         "/chat",
         response_model=ChatResponse,
         responses={402: {"model": QuotaExceededResponse}},
         dependencies=[Depends(auth_guard)],
     )
-    async def chat_endpoint(payload: ChatRequest):
+    async def chat_endpoint(
+        payload: ChatRequest,
+        jwt_user_id: Optional[str] = Depends(resolve_jwt_user),
+        idempotency_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    ):
         user_message = payload.message.strip()
         if not user_message:
             raise HTTPException(
@@ -82,7 +174,7 @@ def create_api_router(
                 detail={"error": "BAD_REQUEST", "message": "Message cannot be empty."},
             )
 
-        user_id = payload.user_id.strip()
+        user_id = enforce_user_identity(payload.user_id, jwt_user_id)
         if not user_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -91,6 +183,16 @@ def create_api_router(
 
         conv_id = payload.conversation_id or str(uuid.uuid4())
         req_id = str(uuid.uuid4())[:8]
+
+        # Enforce conversation ownership before any quota or LLM execution
+        enforce_conversation_ownership(conv_id, user_id)
+
+        # 0. IDEMPOTENCY CHECK (Prevent double-charging on retry)
+        idem_key = (payload.idempotency_key or idempotency_header or "").strip()
+        if idem_key:
+            cached_resp = quota_service.get_idempotent_response(user_id, idem_key)
+            if cached_resp is not None:
+                return ChatResponse(**cached_resp)
 
         # 1. ATOMIC PRE-INFERENCE QUOTA RESERVATION (Race-free reservation)
         decision = await quota_service.reserve_quota(user_id)
@@ -115,6 +217,9 @@ def create_api_router(
                 or "თქვენ ამოწურეთ 3 უფასო შეკითხვა. მასხარასთან საუბრის გასაგრძელებლად საჭიროა წვდომის განახლება.",
                 user_id=user_id,
                 remaining_free_questions=0,
+                gift_available=decision.gift_available,
+                gift_claimed=decision.gift_claimed,
+                gift_questions_amount=decision.gift_questions_amount,
                 upgrade_url="/billing/plans",
             )
             return JSONResponse(status_code=402, content=paywall_response.model_dump())
@@ -136,7 +241,7 @@ def create_api_router(
         start_inference_time = time.perf_counter()
         try:
             llm_response = await llm_provider.chat(llm_request)
-        except LLMConnectionError as e:
+        except LLMConnectionError:
             await quota_service.release_quota(user_id)
             elapsed_ms = round((time.perf_counter() - start_inference_time) * 1000, 2)
             log_request_audit(
@@ -162,7 +267,7 @@ def create_api_router(
                     "retryable": True,
                 },
             )
-        except LLMTimeoutError as e:
+        except LLMTimeoutError:
             await quota_service.release_quota(user_id)
             elapsed_ms = round((time.perf_counter() - start_inference_time) * 1000, 2)
             log_request_audit(
@@ -187,7 +292,7 @@ def create_api_router(
                     "provider": llm_provider.provider_name,
                 },
             )
-        except LLMAuthenticationError as e:
+        except LLMAuthenticationError:
             await quota_service.release_quota(user_id)
             elapsed_ms = round((time.perf_counter() - start_inference_time) * 1000, 2)
             log_request_audit(
@@ -212,7 +317,7 @@ def create_api_router(
                     "provider": llm_provider.provider_name,
                 },
             )
-        except LLMRateLimitError as e:
+        except LLMRateLimitError:
             await quota_service.release_quota(user_id)
             elapsed_ms = round((time.perf_counter() - start_inference_time) * 1000, 2)
             log_request_audit(
@@ -237,7 +342,7 @@ def create_api_router(
                     "provider": llm_provider.provider_name,
                 },
             )
-        except LLMResponseMalformedError as e:
+        except LLMResponseMalformedError:
             await quota_service.release_quota(user_id)
             elapsed_ms = round((time.perf_counter() - start_inference_time) * 1000, 2)
             log_request_audit(
@@ -262,7 +367,7 @@ def create_api_router(
                     "provider": llm_provider.provider_name,
                 },
             )
-        except LLMProviderError as e:
+        except LLMProviderError:
             await quota_service.release_quota(user_id)
             elapsed_ms = round((time.perf_counter() - start_inference_time) * 1000, 2)
             log_request_audit(
@@ -287,7 +392,7 @@ def create_api_router(
                     "provider": llm_provider.provider_name,
                 },
             )
-        except Exception as e:
+        except Exception:
             await quota_service.release_quota(user_id)
             elapsed_ms = round((time.perf_counter() - start_inference_time) * 1000, 2)
             log_request_audit(
@@ -319,9 +424,9 @@ def create_api_router(
         await quota_service.commit_quota(user_id)
         post_decision = await quota_service.check_access(user_id)
 
-        # 7. Commit interaction turn to Conversation Memory
-        memory.add_message(conv_id, "user", user_message)
-        memory.add_message(conv_id, "assistant", sanitized_response)
+        # 7. Commit interaction turn to Conversation Memory bound to user_id
+        memory.add_message(conv_id, "user", user_message, user_id=user_id)
+        memory.add_message(conv_id, "assistant", sanitized_response, user_id=user_id)
 
         # 8. Audit Logging for success turn
         prompt_tokens = llm_response.usage.prompt_tokens if llm_response.usage else None
@@ -340,8 +445,8 @@ def create_api_router(
             http_status=200,
         )
 
-        # 9. Return clean structured response
-        return ChatResponse(
+        # 9. Build and cache idempotent response
+        chat_resp = ChatResponse(
             conversation_id=conv_id,
             response=sanitized_response,
             model=llm_response.model,
@@ -349,24 +454,85 @@ def create_api_router(
             usage=UsageInfo(
                 remaining_free_questions=post_decision.remaining_free_questions,
                 is_paid_user=post_decision.is_subscribed,
+                gift_available=post_decision.gift_available,
+                gift_claimed=post_decision.gift_claimed,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 latency_ms=llm_response.latency_ms,
             ),
         )
+        if idem_key:
+            quota_service.save_idempotent_response(user_id, idem_key, chat_resp.model_dump())
+
+        return chat_resp
 
     @router.get(
         "/quota/{user_id}",
         response_model=QuotaStatusResponse,
         dependencies=[Depends(auth_guard)],
     )
-    async def get_user_quota(user_id: str):
-        decision = await quota_service.check_access(user_id)
+    async def get_user_quota(
+        user_id: str,
+        jwt_user_id: Optional[str] = Depends(resolve_jwt_user),
+    ):
+        effective_user_id = enforce_user_identity(user_id, jwt_user_id)
+        decision = await quota_service.check_access(effective_user_id)
         return QuotaStatusResponse(
-            user_id=user_id,
+            user_id=effective_user_id,
             remaining_free_questions=decision.remaining_free_questions,
             is_paid_user=decision.is_subscribed,
             allowed=decision.allowed,
+            gift_available=decision.gift_available,
+            gift_claimed=decision.gift_claimed,
+            gift_questions_amount=decision.gift_questions_amount,
+        )
+
+    @router.post(
+        "/quota/{user_id}/claim-gift",
+        response_model=QuotaStatusResponse,
+        dependencies=[Depends(auth_guard)],
+    )
+    async def claim_user_gift(
+        user_id: str,
+        jwt_user_id: Optional[str] = Depends(resolve_jwt_user),
+    ):
+        effective_user_id = enforce_user_identity(user_id, jwt_user_id)
+        try:
+            decision = await quota_service.claim_gift(effective_user_id)
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error": "GIFT_NOT_ELIGIBLE", "message": str(e)},
+            )
+        return QuotaStatusResponse(
+            user_id=effective_user_id,
+            remaining_free_questions=decision.remaining_free_questions,
+            is_paid_user=decision.is_subscribed,
+            allowed=decision.allowed,
+            gift_available=decision.gift_available,
+            gift_claimed=decision.gift_claimed,
+            gift_questions_amount=decision.gift_questions_amount,
+        )
+
+    @router.post(
+        "/quota/{user_id}/refund",
+        response_model=QuotaStatusResponse,
+        dependencies=[Depends(auth_guard)],
+    )
+    async def refund_user_quota(
+        user_id: str,
+        jwt_user_id: Optional[str] = Depends(resolve_jwt_user),
+    ):
+        effective_user_id = enforce_user_identity(user_id, jwt_user_id)
+        decision = await quota_service.refund_quota(effective_user_id)
+        return QuotaStatusResponse(
+            user_id=effective_user_id,
+            remaining_free_questions=decision.remaining_free_questions,
+            is_paid_user=decision.is_subscribed,
+            allowed=decision.allowed,
+            gift_available=decision.gift_available,
+            gift_claimed=decision.gift_claimed,
+            gift_questions_amount=decision.gift_questions_amount,
         )
 
     @router.get(
@@ -374,7 +540,19 @@ def create_api_router(
         response_model=ConversationHistoryResponse,
         dependencies=[Depends(auth_guard)],
     )
-    async def get_conversation(conversation_id: str):
+    async def get_conversation(
+        conversation_id: str,
+        user_id: Optional[str] = Query(default=None),
+        x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
+        jwt_user_id: Optional[str] = Depends(resolve_jwt_user),
+    ):
+        caller_user = jwt_user_id or (x_user_id.strip() if x_user_id else None) or (user_id.strip() if user_id else None)
+        if jwt_user_id and user_id and user_id.strip() != jwt_user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "USER_IDENTITY_MISMATCH", "message": "მომხმარებლის იდენტობა არ ემთხვევა JWT ტოკენს."},
+            )
+        enforce_conversation_ownership(conversation_id, caller_user)
         history = memory.get_history(conversation_id)
         return ConversationHistoryResponse(
             conversation_id=conversation_id,
@@ -385,7 +563,19 @@ def create_api_router(
         "/conversations/{conversation_id}",
         dependencies=[Depends(auth_guard)],
     )
-    async def clear_conversation(conversation_id: str):
+    async def clear_conversation(
+        conversation_id: str,
+        user_id: Optional[str] = Query(default=None),
+        x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
+        jwt_user_id: Optional[str] = Depends(resolve_jwt_user),
+    ):
+        caller_user = jwt_user_id or (x_user_id.strip() if x_user_id else None) or (user_id.strip() if user_id else None)
+        if jwt_user_id and user_id and user_id.strip() != jwt_user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "USER_IDENTITY_MISMATCH", "message": "მომხმარებლის იდენტობა არ ემთხვევა JWT ტოკენს."},
+            )
+        enforce_conversation_ownership(conversation_id, caller_user)
         memory.clear(conversation_id)
         return {"status": "cleared", "conversation_id": conversation_id}
 
