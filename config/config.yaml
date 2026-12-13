@@ -1,7 +1,9 @@
 llm:
+  # Switchable brain: "ollama", "gemini", "anthropic" (claude), or "openai"
   provider: "ollama"
   model: "qwen3.6:latest"
   base_url: "http://localhost:11434"
+  cloud_base_url: ""
   api_key: ""
   temperature: 0.85
   top_p: 0.9
@@ -11,10 +13,16 @@ llm:
 
 quota:
   free_questions_limit: 3
+  gift_questions_limit: 5
+  promo_gift_enabled: true
   enforce_quota: true
 
 conversation:
   max_history_messages: 20
+
+storage:
+  mode: "sqlite"
+  sqlite_path: "data/jester_ai.sqlite3"
 
 security:
   api_key: ""

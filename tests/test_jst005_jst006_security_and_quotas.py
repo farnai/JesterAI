@@ -348,3 +348,52 @@ def test_jst006_idempotency_and_refund_and_persistence(secure_app):
     finally:
         reopened_memory.close()
         reopened_quota.close()
+
+
+def test_paid_pack_grant_promo_toggle_and_sse_streaming(secure_app):
+    client = secure_app["client"]
+    user_id = "user_wallet_stream"
+    headers = {"Authorization": f"Bearer {make_jwt(user_id)}"}
+
+    # 1. Stream 1st question via /api/chat/stream SSE
+    with client.stream(
+        "POST",
+        "/api/chat/stream",
+        headers=headers,
+        json={"user_id": user_id, "message": "პირველი სტრიმ კითხვა"},
+    ) as resp:
+        assert resp.status_code == 200
+        body = "".join(resp.iter_text())
+        assert '"type": "meta"' in body
+        assert '"type": "delta"' in body
+        assert '"type": "done"' in body
+        assert '"remaining_free_questions": 2' in body
+
+    # 2. Grant +5 paid pack idempotently (2 + 5 = 7 remaining)
+    g1 = client.post(
+        f"/api/quota/{user_id}/grant-paid",
+        headers=headers,
+        json={"questions": 5, "idempotency_key": "pack-001"},
+    )
+    assert g1.status_code == 200
+    assert g1.json()["paid_credits"] == 5
+    assert g1.json()["remaining_free_questions"] == 7
+
+    g2 = client.post(
+        f"/api/quota/{user_id}/grant-paid",
+        headers=headers,
+        json={"questions": 5, "idempotency_key": "pack-001"},
+    )
+    assert g2.status_code == 200
+    assert g2.json()["paid_credits"] == 5
+    assert g2.json()["remaining_free_questions"] == 7
+
+    # 3. Promo gift toggle disables claim-gift when promo_gift_enabled=False
+    promo_off = InMemoryQuotaService(free_questions_limit=3, gift_questions_limit=5, promo_gift_enabled=False)
+    promo_off.set_usage(user_id, 3)
+    import asyncio
+    decision_off = asyncio.run(promo_off.check_access(user_id))
+    assert decision_off.promo_gift_enabled is False
+    assert decision_off.gift_available is False
+    with pytest.raises(ValueError):
+        asyncio.run(promo_off.claim_gift(user_id))

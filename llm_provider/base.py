@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
@@ -68,6 +68,12 @@ class LLMProvider(ABC):
     async def chat(self, request: LLMRequest) -> LLMResponse:
         """Executes a completion/chat request against the model engine."""
         pass
+
+    async def stream_chat(self, request: LLMRequest) -> AsyncIterator[str]:
+        """Streams response text deltas; subclasses override for true token streaming."""
+        resp = await self.chat(request)
+        if resp.content:
+            yield resp.content
 
     @abstractmethod
     async def health_check(self) -> ProviderMetadata:

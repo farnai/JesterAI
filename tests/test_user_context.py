@@ -57,3 +57,31 @@ def test_context_builder_without_sovereign_context():
 
     system_msg = messages[0]["content"]
     assert "### THE CURRENT SOVEREIGN" not in system_msg
+
+
+def test_context_builder_formats_planets_interests_and_blocks_sensitive_keys():
+    pm = PersonaManager(persona_dir=PERSONA_DIR)
+    cb = ContextBuilder(persona_manager=pm)
+
+    ctx = UserContext(
+        name="ნინო",
+        zodiac="Taurus",
+        custom_attributes={
+            "moon_sign": "Leo",
+            "ascendant_sign": "Scorpio",
+            "planets": {"mercury": "Gemini", "venus": "Aries", "mars": "Pisces"},
+            "interests": ["კულინარია", "კინო"],
+            "surface_context": {"surface": "compare", "title": "დინამიკა", "target_name": "ლუკა"},
+            "sun_longitude": "54.12",
+            "houses": "[1,2,3]",
+        },
+    )
+    messages = cb.build_messages(current_message="რა ხდება?", user_context=ctx, include_examples=False)
+    system_msg = messages[0]["content"]
+    assert "კურო (Taurus)" in system_msg
+    assert "მერკური: ტყუპები (Gemini)" in system_msg
+    assert "ვენერა: ვერძი (Aries)" in system_msg
+    assert "კულინარია, კინო" in system_msg
+    assert "Other Person: ლუკა" in system_msg
+    assert "54.12" not in system_msg
+    assert "[1,2,3]" not in system_msg

@@ -5,41 +5,44 @@ from .service import EntitlementService, QuotaDecision
 
 
 class InMemoryQuotaService(EntitlementService):
-    """Thread-safe in-memory quota tracking implementation with 3+5 gift lifecycle, idempotency, and refund.
-    
-    Enforces the launch quota rule:
-    - Every user gets 3 initial free text questions (`free_questions_limit`).
-    - Once the 3 initial questions are exhausted, the user becomes eligible for a one-time gift of 5 questions (`gift_questions_limit`).
-    - Claiming the gift grants +5 questions once per user.
-    - Subsequent questions after exhausting all granted questions are blocked with HTTP 402.
-    """
+    """Thread-safe in-memory quota tracking implementation with 3 + promo 5 + paid wallet packs."""
 
     def __init__(
         self,
         free_questions_limit: int = 3,
         gift_questions_limit: int = 5,
+        promo_gift_enabled: bool = True,
         enforce: bool = True,
     ):
         self.free_questions_limit = free_questions_limit
         self.gift_questions_limit = gift_questions_limit
+        self.promo_gift_enabled = promo_gift_enabled
         self.enforce = enforce
         self._usage: Dict[str, int] = {}
         self._active_reservations: Dict[str, int] = {}
+        self._paid_credits: Dict[str, int] = {}
         self._gift_claimed: Set[str] = set()
         self._idempotency_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._lock = threading.Lock()
 
     def _effective_limit_unlocked(self, user_id: str) -> int:
+        total = self.free_questions_limit + self._paid_credits.get(user_id, 0)
         if user_id in self._gift_claimed:
-            return self.free_questions_limit + self.gift_questions_limit
-        return self.free_questions_limit
+            total += self.gift_questions_limit
+        return total
 
     def _build_decision_unlocked(self, user_id: str, remaining: int, allowed: bool) -> QuotaDecision:
         claimed = user_id in self._gift_claimed
+        paid = self._paid_credits.get(user_id, 0)
         used = self._usage.get(user_id, 0)
         reserved = self._active_reservations.get(user_id, 0)
         initial_exhausted = (used + reserved) >= self.free_questions_limit
-        gift_available = initial_exhausted and (not claimed) and (self.gift_questions_limit > 0)
+        gift_available = (
+            self.promo_gift_enabled
+            and initial_exhausted
+            and (not claimed)
+            and (self.gift_questions_limit > 0)
+        )
 
         if allowed:
             return QuotaDecision(
@@ -49,6 +52,8 @@ class InMemoryQuotaService(EntitlementService):
                 gift_available=gift_available,
                 gift_claimed=claimed,
                 gift_questions_amount=self.gift_questions_limit,
+                paid_credits=paid,
+                promo_gift_enabled=self.promo_gift_enabled,
             )
 
         return QuotaDecision(
@@ -58,6 +63,8 @@ class InMemoryQuotaService(EntitlementService):
             gift_available=gift_available,
             gift_claimed=claimed,
             gift_questions_amount=self.gift_questions_limit,
+            paid_credits=paid,
+            promo_gift_enabled=self.promo_gift_enabled,
             rejection_code="QUOTA_EXCEEDED",
             rejection_message="თქვენ ამოწურეთ 3 უფასო შეკითხვა. მასხარასთან საუბრის გასაგრძელებლად საჭიროა წვდომის განახლება.",
         )
@@ -71,6 +78,8 @@ class InMemoryQuotaService(EntitlementService):
                 gift_available=False,
                 gift_claimed=False,
                 gift_questions_amount=self.gift_questions_limit,
+                paid_credits=0,
+                promo_gift_enabled=self.promo_gift_enabled,
             )
 
         with self._lock:
@@ -81,7 +90,6 @@ class InMemoryQuotaService(EntitlementService):
             return self._build_decision_unlocked(user_id, remaining=remaining, allowed=(remaining > 0))
 
     async def reserve_quota(self, user_id: str, entitlement_token: Optional[str] = None) -> QuotaDecision:
-        """Atomically reserves one question turn if quota is available."""
         if not self.enforce:
             return QuotaDecision(
                 allowed=True,
@@ -90,6 +98,8 @@ class InMemoryQuotaService(EntitlementService):
                 gift_available=False,
                 gift_claimed=False,
                 gift_questions_amount=self.gift_questions_limit,
+                paid_credits=0,
+                promo_gift_enabled=self.promo_gift_enabled,
             )
 
         with self._lock:
@@ -102,11 +112,9 @@ class InMemoryQuotaService(EntitlementService):
                 self._active_reservations[user_id] = reserved + 1
                 remaining_after = max(0, available - 1)
                 return self._build_decision_unlocked(user_id, remaining=remaining_after, allowed=True)
-            else:
-                return self._build_decision_unlocked(user_id, remaining=0, allowed=False)
+            return self._build_decision_unlocked(user_id, remaining=0, allowed=False)
 
     async def commit_quota(self, user_id: str) -> None:
-        """Finalizes consumption: decrements active reservation and increments permanent usage."""
         if not self.enforce:
             return
         with self._lock:
@@ -116,7 +124,6 @@ class InMemoryQuotaService(EntitlementService):
             self._usage[user_id] = self._usage.get(user_id, 0) + 1
 
     async def release_quota(self, user_id: str) -> None:
-        """Releases an active reservation on inference failure without consuming quota."""
         if not self.enforce:
             return
         with self._lock:
@@ -125,18 +132,15 @@ class InMemoryQuotaService(EntitlementService):
                 self._active_reservations[user_id] = active - 1
 
     async def consume_quota(self, user_id: str) -> None:
-        """Directly records one consumed question turn (backward compatibility)."""
         if not self.enforce:
             return
         with self._lock:
             self._usage[user_id] = self._usage.get(user_id, 0) + 1
 
     async def claim_gift(self, user_id: str) -> QuotaDecision:
-        """Grants the one-time 5 gift questions once the initial 3 free questions are exhausted.
-        Idempotent: if already claimed, returns current quota decision without re-granting.
-        Raises ValueError if initial 3 questions have not been exhausted yet.
-        """
         with self._lock:
+            if not self.promo_gift_enabled:
+                raise ValueError("ამჟამად საჩუქარი კითხვების აქცია აქტიური არ არის.")
             used = self._usage.get(user_id, 0)
             reserved = self._active_reservations.get(user_id, 0)
             if user_id in self._gift_claimed:
@@ -145,17 +149,39 @@ class InMemoryQuotaService(EntitlementService):
                 return self._build_decision_unlocked(user_id, remaining=remaining, allowed=(remaining > 0))
 
             if (used + reserved) < self.free_questions_limit:
-                raise ValueError(
-                    "საჩუქრის მისაღებად ჯერ უნდა ამოწუროთ საწყისი 3 უფასო შეკითხვა."
-                )
+                raise ValueError("საჩუქრის მისაღებად ჯერ უნდა ამოწუროთ საწყისი 3 უფასო შეკითხვა.")
 
             self._gift_claimed.add(user_id)
             limit = self._effective_limit_unlocked(user_id)
             remaining = max(0, limit - (used + reserved))
             return self._build_decision_unlocked(user_id, remaining=remaining, allowed=(remaining > 0))
 
+    async def grant_paid_questions(
+        self,
+        user_id: str,
+        questions: int,
+        idempotency_key: Optional[str] = None,
+    ) -> QuotaDecision:
+        if questions <= 0:
+            raise ValueError("Questions grant must be positive.")
+        clean_key = (idempotency_key or "").strip()
+        with self._lock:
+            if clean_key:
+                idem_tuple = (user_id, f"paid_grant:{clean_key}")
+                if idem_tuple in self._idempotency_cache:
+                    used = self._usage.get(user_id, 0)
+                    reserved = self._active_reservations.get(user_id, 0)
+                    remaining = max(0, self._effective_limit_unlocked(user_id) - (used + reserved))
+                    return self._build_decision_unlocked(user_id, remaining=remaining, allowed=(remaining > 0))
+                self._idempotency_cache[idem_tuple] = {"questions": questions}
+
+            self._paid_credits[user_id] = self._paid_credits.get(user_id, 0) + questions
+            used = self._usage.get(user_id, 0)
+            reserved = self._active_reservations.get(user_id, 0)
+            remaining = max(0, self._effective_limit_unlocked(user_id) - (used + reserved))
+            return self._build_decision_unlocked(user_id, remaining=remaining, allowed=(remaining > 0))
+
     async def refund_quota(self, user_id: str) -> QuotaDecision:
-        """Refunds one committed question turn back to the user."""
         with self._lock:
             used = self._usage.get(user_id, 0)
             if used > 0:
@@ -194,16 +220,15 @@ class InMemoryQuotaService(EntitlementService):
             return user_id in self._gift_claimed
 
     def set_usage(self, user_id: str, count: int) -> None:
-        """Utility for test setups."""
         with self._lock:
             self._usage[user_id] = count
 
     def reset(self, user_id: Optional[str] = None) -> None:
-        """Resets quota, gift status, idempotency cache, and active reservations."""
         with self._lock:
             if user_id:
                 self._usage.pop(user_id, None)
                 self._active_reservations.pop(user_id, None)
+                self._paid_credits.pop(user_id, None)
                 self._gift_claimed.discard(user_id)
                 keys_to_remove = [k for k in self._idempotency_cache if k[0] == user_id]
                 for k in keys_to_remove:
@@ -211,5 +236,6 @@ class InMemoryQuotaService(EntitlementService):
             else:
                 self._usage.clear()
                 self._active_reservations.clear()
+                self._paid_credits.clear()
                 self._gift_claimed.clear()
                 self._idempotency_cache.clear()

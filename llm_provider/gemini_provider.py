@@ -1,5 +1,6 @@
+import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 import httpx
 
 from .base import LLMProvider, LLMRequest, LLMResponse, LLMTokenUsage, ProviderMetadata
@@ -32,7 +33,7 @@ class GeminiProvider(LLMProvider):
         self.api_key = api_key
         # Clean model name if passed with 'models/' prefix and ensure valid cloud model fallback
         cleaned_model = model.strip().removeprefix("models/") if model else ""
-        if not cleaned_model or "qwen" in cleaned_model.lower() or "llama" in cleaned_model.lower():
+        if not cleaned_model or any(tok in cleaned_model.lower() for tok in ("qwen", "llama", "claude", "gpt")):
             cleaned_model = "gemini-1.5-flash"
         self.model = cleaned_model
         self.temperature = temperature
@@ -188,6 +189,67 @@ class GeminiProvider(LLMProvider):
             usage=usage,
             raw_response=data,
         )
+
+    async def stream_chat(self, request: LLMRequest) -> AsyncIterator[str]:
+        if not self.api_key:
+            raise LLMAuthenticationError(
+                "GEMINI_API_KEY is not configured or is empty. "
+                "Ensure GEMINI_API_KEY is set in environment variables or configuration.",
+                provider=self.provider_name,
+            )
+
+        url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
+        system_instruction_text = ""
+        contents = []
+        for m in request.messages:
+            if m.role == "system":
+                system_instruction_text += f"{m.content}\n"
+            else:
+                gemini_role = "model" if m.role == "assistant" else "user"
+                contents.append({"role": gemini_role, "parts": [{"text": m.content}]})
+
+        payload: Dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": request.temperature if request.temperature is not None else self.temperature,
+                "topP": request.top_p if request.top_p is not None else self.top_p,
+                "maxOutputTokens": request.max_tokens or 2048,
+            },
+        }
+        if system_instruction_text.strip():
+            payload["system_instruction"] = {"parts": [{"text": system_instruction_text.strip()}]}
+
+        headers = {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            try:
+                async with client.stream("POST", url, json=payload, headers=headers) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        clean = line.strip()
+                        if not clean or not clean.startswith("data:"):
+                            continue
+                        raw_json = clean[5:].strip()
+                        if not raw_json or raw_json == "[DONE]":
+                            continue
+                        try:
+                            chunk = json.loads(raw_json)
+                        except json.JSONDecodeError:
+                            continue
+                        for cand in chunk.get("candidates", []):
+                            for part in cand.get("content", {}).get("parts", []):
+                                text = part.get("text")
+                                if text:
+                                    yield str(text)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                raise LLMConnectionError("Failed to connect to Google Gemini API", provider=self.provider_name, original_error=e)
+            except httpx.TimeoutException as e:
+                raise LLMTimeoutError(f"Gemini stream timed out after {self.timeout}s", provider=self.provider_name, original_error=e)
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in (401, 403):
+                    raise LLMAuthenticationError(f"Gemini authentication failed (HTTP {e.response.status_code})", provider=self.provider_name, original_error=e)
+                if e.response.status_code == 429:
+                    raise LLMRateLimitError("Gemini rate limit / quota exceeded (HTTP 429)", provider=self.provider_name, original_error=e)
+                raise LLMProviderError(f"Gemini API returned HTTP {e.response.status_code}", provider=self.provider_name, original_error=e)
 
     async def health_check(self) -> ProviderMetadata:
         if not self.api_key:

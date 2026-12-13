@@ -1,5 +1,6 @@
+import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 import httpx
 
 from .base import LLMProvider, LLMRequest, LLMResponse, LLMTokenUsage, ProviderMetadata
@@ -128,6 +129,65 @@ class OllamaProvider(LLMProvider):
             usage=usage,
             raw_response=data,
         )
+
+    async def stream_chat(self, request: LLMRequest) -> AsyncIterator[str]:
+        url = f"{self.base_url}/api/chat"
+        opts: Dict[str, Any] = {
+            "temperature": request.temperature if request.temperature is not None else self.temperature,
+            "top_p": request.top_p if request.top_p is not None else self.top_p,
+            "num_ctx": self.num_ctx,
+        }
+        if self.frequency_penalty is not None:
+            opts["frequency_penalty"] = self.frequency_penalty
+        if request.extra_options:
+            opts.update(request.extra_options)
+
+        payload = {
+            "model": self.model,
+            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+            "stream": True,
+            "options": opts,
+        }
+
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            try:
+                async with client.stream("POST", url, json=payload) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        clean = line.strip()
+                        if not clean:
+                            continue
+                        try:
+                            chunk = json.loads(clean)
+                        except json.JSONDecodeError:
+                            continue
+                        delta = chunk.get("message", {}).get("content")
+                        if delta:
+                            yield str(delta)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                raise LLMConnectionError(
+                    f"Unable to connect to Ollama at {self.base_url}. Ensure 'ollama serve' is running. Error: {e}",
+                    provider=self.provider_name,
+                    original_error=e,
+                )
+            except httpx.TimeoutException as e:
+                raise LLMTimeoutError(
+                    f"Ollama stream timed out after {self.timeout}s: {e}",
+                    provider=self.provider_name,
+                    original_error=e,
+                )
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code == 429:
+                    raise LLMRateLimitError(
+                        "Ollama rate limit / resource exhaustion",
+                        provider=self.provider_name,
+                        original_error=e,
+                    )
+                raise LLMProviderError(
+                    f"Ollama returned HTTP {e.response.status_code}",
+                    provider=self.provider_name,
+                    original_error=e,
+                )
 
     async def health_check(self) -> ProviderMetadata:
         url = f"{self.base_url}/api/tags"

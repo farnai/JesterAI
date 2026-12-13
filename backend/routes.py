@@ -1,14 +1,16 @@
+import json
 import time
 import uuid
 from typing import Optional
 import jwt
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .schemas import (
     ChatRequest,
     ChatResponse,
     ConversationHistoryResponse,
+    GrantPaidQuotaRequest,
     HealthResponse,
     MessageItem,
     PersonaResponse,
@@ -220,6 +222,8 @@ def create_api_router(
                 gift_available=decision.gift_available,
                 gift_claimed=decision.gift_claimed,
                 gift_questions_amount=decision.gift_questions_amount,
+                paid_credits=decision.paid_credits,
+                promo_gift_enabled=decision.promo_gift_enabled,
                 upgrade_url="/billing/plans",
             )
             return JSONResponse(status_code=402, content=paywall_response.model_dump())
@@ -456,6 +460,9 @@ def create_api_router(
                 is_paid_user=post_decision.is_subscribed,
                 gift_available=post_decision.gift_available,
                 gift_claimed=post_decision.gift_claimed,
+                gift_questions_amount=post_decision.gift_questions_amount,
+                paid_credits=post_decision.paid_credits,
+                promo_gift_enabled=post_decision.promo_gift_enabled,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 latency_ms=llm_response.latency_ms,
@@ -465,6 +472,137 @@ def create_api_router(
             quota_service.save_idempotent_response(user_id, idem_key, chat_resp.model_dump())
 
         return chat_resp
+
+    @router.post(
+        "/chat/stream",
+        responses={402: {"model": QuotaExceededResponse}},
+        dependencies=[Depends(auth_guard)],
+    )
+    async def chat_stream_endpoint(
+        payload: ChatRequest,
+        jwt_user_id: Optional[str] = Depends(resolve_jwt_user),
+        idempotency_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    ):
+        user_message = payload.message.strip()
+        if not user_message:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error": "BAD_REQUEST", "message": "Message cannot be empty."},
+            )
+
+        user_id = enforce_user_identity(payload.user_id, jwt_user_id)
+        if not user_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error": "BAD_REQUEST", "message": "user_id cannot be empty."},
+            )
+
+        conv_id = payload.conversation_id or str(uuid.uuid4())
+        req_id = str(uuid.uuid4())[:8]
+        enforce_conversation_ownership(conv_id, user_id)
+
+        idem_key = (payload.idempotency_key or idempotency_header or "").strip()
+        if idem_key:
+            cached_resp = quota_service.get_idempotent_response(user_id, idem_key)
+            if cached_resp is not None:
+                async def _replay_stream():
+                    yield f"data: {json.dumps({'type': 'meta', 'conversation_id': cached_resp['conversation_id']}, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'type': 'delta', 'content': cached_resp['response']}, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'type': 'done', **cached_resp}, ensure_ascii=False)}\n\n"
+                return StreamingResponse(_replay_stream(), media_type="text/event-stream")
+
+        decision = await quota_service.reserve_quota(user_id)
+        if not decision.allowed:
+            paywall_response = QuotaExceededResponse(
+                error="QUOTA_EXCEEDED",
+                message=decision.rejection_message
+                or "თქვენ ამოწურეთ 3 უფასო შეკითხვა. მასხარასთან საუბრის გასაგრძელებლად საჭიროა წვდომის განახლება.",
+                user_id=user_id,
+                remaining_free_questions=0,
+                gift_available=decision.gift_available,
+                gift_claimed=decision.gift_claimed,
+                gift_questions_amount=decision.gift_questions_amount,
+                paid_credits=decision.paid_credits,
+                promo_gift_enabled=decision.promo_gift_enabled,
+                upgrade_url="/billing/plans",
+            )
+            return JSONResponse(status_code=402, content=paywall_response.model_dump())
+
+        history = memory.get_history(conv_id)
+        llm_messages = context_builder.build_llm_messages(
+            current_message=user_message,
+            history=history,
+            include_examples=True,
+            user_context=payload.user_context,
+        )
+        llm_request = LLMRequest(messages=llm_messages, stream=True)
+
+        async def _sse_generator():
+            start_t = time.perf_counter()
+            chunks: list[str] = []
+            try:
+                yield f"data: {json.dumps({'type': 'meta', 'conversation_id': conv_id}, ensure_ascii=False)}\n\n"
+                async for piece in llm_provider.stream_chat(llm_request):
+                    if piece:
+                        chunks.append(piece)
+                        yield f"data: {json.dumps({'type': 'delta', 'content': piece}, ensure_ascii=False)}\n\n"
+
+                raw_text = "".join(chunks)
+                sanitized_response = output_filter.sanitize(raw_text)
+                if not sanitized_response:
+                    raise LLMResponseMalformedError("ცარიელი პასუხი სააზროვნო ძრავიდან.", provider=llm_provider.provider_name)
+
+                await quota_service.commit_quota(user_id)
+                post_decision = await quota_service.check_access(user_id)
+                memory.add_message(conv_id, "user", user_message, user_id=user_id)
+                memory.add_message(conv_id, "assistant", sanitized_response, user_id=user_id)
+
+                elapsed_ms = round((time.perf_counter() - start_t) * 1000, 2)
+                log_request_audit(
+                    request_id=req_id,
+                    user_id=user_id,
+                    conversation_id=conv_id,
+                    provider=llm_provider.provider_name,
+                    model=llm_provider.model_name,
+                    latency_ms=elapsed_ms,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    quota_status="active" if post_decision.allowed else "exhausted",
+                    remaining_free_questions=post_decision.remaining_free_questions,
+                    http_status=200,
+                )
+
+                chat_resp = ChatResponse(
+                    conversation_id=conv_id,
+                    response=sanitized_response,
+                    model=llm_provider.model_name,
+                    provider=llm_provider.provider_name,
+                    usage=UsageInfo(
+                        remaining_free_questions=post_decision.remaining_free_questions,
+                        is_paid_user=post_decision.is_subscribed,
+                        gift_available=post_decision.gift_available,
+                        gift_claimed=post_decision.gift_claimed,
+                        gift_questions_amount=post_decision.gift_questions_amount,
+                        paid_credits=post_decision.paid_credits,
+                        promo_gift_enabled=post_decision.promo_gift_enabled,
+                        latency_ms=elapsed_ms,
+                    ),
+                )
+                if idem_key:
+                    quota_service.save_idempotent_response(user_id, idem_key, chat_resp.model_dump())
+
+                yield f"data: {json.dumps({'type': 'done', **chat_resp.model_dump()}, ensure_ascii=False)}\n\n"
+            except Exception as exc:
+                await quota_service.release_quota(user_id)
+                err_code = "PROVIDER_UNAVAILABLE" if isinstance(exc, (LLMConnectionError, LLMTimeoutError)) else "PROVIDER_ERROR"
+                err_msg = "სააზროვნო ძრავთან კავშირი ვერ მოხერხდა ან პასუხი შეწყდა."
+                yield f"data: {json.dumps({'type': 'error', 'error': err_code, 'message': err_msg}, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _sse_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @router.get(
         "/quota/{user_id}",
@@ -485,6 +623,8 @@ def create_api_router(
             gift_available=decision.gift_available,
             gift_claimed=decision.gift_claimed,
             gift_questions_amount=decision.gift_questions_amount,
+            paid_credits=decision.paid_credits,
+            promo_gift_enabled=decision.promo_gift_enabled,
         )
 
     @router.post(
@@ -512,6 +652,36 @@ def create_api_router(
             gift_available=decision.gift_available,
             gift_claimed=decision.gift_claimed,
             gift_questions_amount=decision.gift_questions_amount,
+            paid_credits=decision.paid_credits,
+            promo_gift_enabled=decision.promo_gift_enabled,
+        )
+
+    @router.post(
+        "/quota/{user_id}/grant-paid",
+        response_model=QuotaStatusResponse,
+        dependencies=[Depends(auth_guard)],
+    )
+    async def grant_paid_user_quota(
+        user_id: str,
+        payload: GrantPaidQuotaRequest,
+        jwt_user_id: Optional[str] = Depends(resolve_jwt_user),
+    ):
+        effective_user_id = enforce_user_identity(user_id, jwt_user_id)
+        decision = await quota_service.grant_paid_questions(
+            effective_user_id,
+            questions=payload.questions,
+            idempotency_key=payload.idempotency_key,
+        )
+        return QuotaStatusResponse(
+            user_id=effective_user_id,
+            remaining_free_questions=decision.remaining_free_questions,
+            is_paid_user=decision.is_subscribed,
+            allowed=decision.allowed,
+            gift_available=decision.gift_available,
+            gift_claimed=decision.gift_claimed,
+            gift_questions_amount=decision.gift_questions_amount,
+            paid_credits=decision.paid_credits,
+            promo_gift_enabled=decision.promo_gift_enabled,
         )
 
     @router.post(
@@ -533,6 +703,8 @@ def create_api_router(
             gift_available=decision.gift_available,
             gift_claimed=decision.gift_claimed,
             gift_questions_amount=decision.gift_questions_amount,
+            paid_credits=decision.paid_credits,
+            promo_gift_enabled=decision.promo_gift_enabled,
         )
 
     @router.get(

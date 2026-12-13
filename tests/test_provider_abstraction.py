@@ -1,5 +1,6 @@
 import pytest
 from llm_provider import (
+    AnthropicProvider,
     GeminiProvider,
     LLMAuthenticationError,
     LLMConnectionError,
@@ -7,6 +8,7 @@ from llm_provider import (
     LLMRequest,
     MockProvider,
     OllamaProvider,
+    OpenAIProvider,
     get_llm_provider,
 )
 from pydantic import BaseModel
@@ -108,3 +110,16 @@ def test_provider_factory_dynamic_selection():
     with pytest.raises(ValueError) as exc:
         get_llm_provider(cfg_invalid)
     assert "Unsupported LLM provider" in str(exc.value)
+
+
+
+def test_provider_factory_anthropic_and_openai_selection():
+    cfg_claude = DummySettings(llm=DummySettings.DummyLLM(provider="claude", model="claude-sonnet-4-5", api_key="ant-key"))
+    p_claude = get_llm_provider(cfg_claude)
+    assert isinstance(p_claude, AnthropicProvider)
+    assert p_claude.provider_name == "anthropic"
+
+    cfg_openai = DummySettings(llm=DummySettings.DummyLLM(provider="openai", model="gpt-4o-mini", api_key="oai-key"))
+    p_openai = get_llm_provider(cfg_openai)
+    assert isinstance(p_openai, OpenAIProvider)
+    assert p_openai.provider_name == "openai"

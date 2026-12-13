@@ -13,10 +13,13 @@ class UserContext(BaseModel):
 
 class UsageInfo(BaseModel):
     """Usage and performance metrics returned with the chat response."""
-    remaining_free_questions: int = Field(..., description="Questions remaining before paywall")
+    remaining_free_questions: int = Field(..., description="Questions remaining across free, gift, and paid packs")
     is_paid_user: bool = Field(default=False, description="Whether user has an active subscription")
-    gift_available: bool = Field(default=False, description="Whether the one-time 5 gift questions can be claimed")
-    gift_claimed: bool = Field(default=False, description="Whether the one-time 5 gift questions have been claimed")
+    gift_available: bool = Field(default=False, description="Whether the promo gift questions can be claimed")
+    gift_claimed: bool = Field(default=False, description="Whether the promo gift questions have been claimed")
+    gift_questions_amount: int = Field(default=5, description="Number of promo gift questions")
+    paid_credits: int = Field(default=0, description="Cumulative paid questions unlocked via Stars Wallet")
+    promo_gift_enabled: bool = Field(default=True, description="Whether promo gift campaign is enabled")
     prompt_tokens: Optional[int] = Field(default=None, description="Prompt tokens evaluated")
     completion_tokens: Optional[int] = Field(default=None, description="Tokens generated")
     latency_ms: Optional[float] = Field(default=None, description="Inference latency in milliseconds")
@@ -56,6 +59,8 @@ class QuotaExceededResponse(BaseModel):
     gift_available: bool = False
     gift_claimed: bool = False
     gift_questions_amount: int = 5
+    paid_credits: int = 0
+    promo_gift_enabled: bool = True
     upgrade_url: str = "/billing/plans"
 
 
@@ -68,6 +73,13 @@ class QuotaStatusResponse(BaseModel):
     gift_available: bool = False
     gift_claimed: bool = False
     gift_questions_amount: int = 5
+    paid_credits: int = 0
+    promo_gift_enabled: bool = True
+
+
+class GrantPaidQuotaRequest(BaseModel):
+    questions: int = Field(..., ge=1, le=100)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
 class MessageItem(BaseModel):
