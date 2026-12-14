@@ -3,6 +3,7 @@ import time
 import uuid
 from typing import Optional
 import jwt
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -20,6 +21,7 @@ from .schemas import (
 )
 from conversation import ConversationMemory
 from jester_core import ContextBuilder, OutputFilter, PersonaManager
+from jester_core.compatibility_guard import comparison_score_reply
 from jester_core.observability import log_request_audit
 from jester_core.quota import EntitlementService
 from llm_provider import (
@@ -29,6 +31,7 @@ from llm_provider import (
     LLMProviderError,
     LLMRateLimitError,
     LLMRequest,
+    LLMResponse,
     LLMResponseMalformedError,
     LLMTimeoutError,
 )
@@ -244,7 +247,12 @@ def create_api_router(
         # 4. Invoke LLM Provider with Failure Observability and Automatic Quota Release
         start_inference_time = time.perf_counter()
         try:
-            llm_response = await llm_provider.chat(llm_request)
+            score_reply = comparison_score_reply(user_message)
+            llm_response = (
+                LLMResponse(content=score_reply, model="compatibility-guard", provider="jester", latency_ms=0)
+                if score_reply is not None
+                else await llm_provider.chat(llm_request)
+            )
         except LLMConnectionError:
             await quota_service.release_quota(user_id)
             elapsed_ms = round((time.perf_counter() - start_inference_time) * 1000, 2)
@@ -528,31 +536,39 @@ def create_api_router(
             )
             return JSONResponse(status_code=402, content=paywall_response.model_dump())
 
-        history = memory.get_history(conv_id)
-        llm_messages = context_builder.build_llm_messages(
-            current_message=user_message,
-            history=history,
-            include_examples=True,
-            user_context=payload.user_context,
-        )
-        llm_request = LLMRequest(messages=llm_messages, stream=True)
-
         async def _sse_generator():
             start_t = time.perf_counter()
             chunks: list[str] = []
+            committed = False
             try:
                 yield f"data: {json.dumps({'type': 'meta', 'conversation_id': conv_id}, ensure_ascii=False)}\n\n"
-                async for piece in llm_provider.stream_chat(llm_request):
-                    if piece:
-                        chunks.append(piece)
-                        yield f"data: {json.dumps({'type': 'delta', 'content': piece}, ensure_ascii=False)}\n\n"
+                score_reply = comparison_score_reply(user_message)
+                if score_reply is not None:
+                    chunks.append(score_reply)
+                    yield f"data: {json.dumps({'type': 'delta', 'content': score_reply}, ensure_ascii=False)}\n\n"
+                else:
+                    history = memory.get_history(conv_id)
+                    llm_messages = context_builder.build_llm_messages(
+                        current_message=user_message,
+                        history=history,
+                        include_examples=True,
+                        user_context=payload.user_context,
+                    )
+                    llm_request = LLMRequest(messages=llm_messages, stream=True)
+                    async for piece in llm_provider.stream_chat(llm_request):
+                        if piece:
+                            chunks.append(piece)
+                            yield f"data: {json.dumps({'type': 'delta', 'content': piece}, ensure_ascii=False)}\n\n"
 
+                reply_provider = "jester" if score_reply is not None else llm_provider.provider_name
+                reply_model = "compatibility-guard" if score_reply is not None else llm_provider.model_name
                 raw_text = "".join(chunks)
                 sanitized_response = output_filter.sanitize(raw_text)
                 if not sanitized_response:
                     raise LLMResponseMalformedError("ცარიელი პასუხი სააზროვნო ძრავიდან.", provider=llm_provider.provider_name)
 
                 await quota_service.commit_quota(user_id)
+                committed = True
                 post_decision = await quota_service.check_access(user_id)
                 memory.add_message(conv_id, "user", user_message, user_id=user_id)
                 memory.add_message(conv_id, "assistant", sanitized_response, user_id=user_id)
@@ -562,8 +578,8 @@ def create_api_router(
                     request_id=req_id,
                     user_id=user_id,
                     conversation_id=conv_id,
-                    provider=llm_provider.provider_name,
-                    model=llm_provider.model_name,
+                    provider=reply_provider,
+                    model=reply_model,
                     latency_ms=elapsed_ms,
                     prompt_tokens=0,
                     completion_tokens=0,
@@ -575,8 +591,8 @@ def create_api_router(
                 chat_resp = ChatResponse(
                     conversation_id=conv_id,
                     response=sanitized_response,
-                    model=llm_provider.model_name,
-                    provider=llm_provider.provider_name,
+                    model=reply_model,
+                    provider=reply_provider,
                     usage=UsageInfo(
                         remaining_free_questions=post_decision.remaining_free_questions,
                         is_paid_user=post_decision.is_subscribed,
@@ -593,10 +609,18 @@ def create_api_router(
 
                 yield f"data: {json.dumps({'type': 'done', **chat_resp.model_dump()}, ensure_ascii=False)}\n\n"
             except Exception as exc:
-                await quota_service.release_quota(user_id)
                 err_code = "PROVIDER_UNAVAILABLE" if isinstance(exc, (LLMConnectionError, LLMTimeoutError)) else "PROVIDER_ERROR"
                 err_msg = "სააზროვნო ძრავთან კავშირი ვერ მოხერხდა ან პასუხი შეწყდა."
-                yield f"data: {json.dumps({'type': 'error', 'error': err_code, 'message': err_msg}, ensure_ascii=False)}\n\n"
+            else:
+                return
+            finally:
+                if not committed:
+                    # Disconnects close or cancel the generator without raising Exception.
+                    # Never release another request's reservation after this one commits.
+                    with CancelScope(shield=True):
+                        await quota_service.release_quota(user_id)
+
+            yield f"data: {json.dumps({'type': 'error', 'error': err_code, 'message': err_msg}, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(
             _sse_generator(),

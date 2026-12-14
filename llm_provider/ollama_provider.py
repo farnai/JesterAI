@@ -25,6 +25,7 @@ class OllamaProvider(LLMProvider):
         frequency_penalty: Optional[float] = 0.35,
         num_ctx: int = 8192,
         timeout_seconds: float = 240.0,
+        think: bool | None = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -33,6 +34,7 @@ class OllamaProvider(LLMProvider):
         self.frequency_penalty = frequency_penalty
         self.num_ctx = num_ctx
         self.timeout = timeout_seconds
+        self.think = think
 
     @property
     def provider_name(self) -> str:
@@ -64,6 +66,8 @@ class OllamaProvider(LLMProvider):
             "stream": False,
             "options": opts,
         }
+        if self.think is not None:
+            payload["think"] = self.think
 
         start_time = time.perf_counter()
         async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -148,6 +152,8 @@ class OllamaProvider(LLMProvider):
             "stream": True,
             "options": opts,
         }
+        if self.think is not None:
+            payload["think"] = self.think
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             try:

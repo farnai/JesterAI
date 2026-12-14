@@ -48,6 +48,7 @@ def secure_app(tmp_path):
     )
     app.include_router(router)
     yield {
+        "router": router,
         "client": TestClient(app),
         "provider": provider,
         "memory": memory,
@@ -397,3 +398,58 @@ def test_paid_pack_grant_promo_toggle_and_sse_streaming(secure_app):
     assert decision_off.gift_available is False
     with pytest.raises(ValueError):
         asyncio.run(promo_off.claim_gift(user_id))
+
+def test_stream_disconnect_releases_unspent_question(secure_app):
+    import asyncio
+
+    from backend.schemas import ChatRequest
+
+    user_id = "isolated_stream_disconnect"
+    quota = secure_app["quota"]
+    router = secure_app["router"]
+    endpoint = next(route.endpoint for route in router.routes if route.path == "/api/chat/stream")
+
+    async def check():
+        response = await endpoint(
+            ChatRequest(user_id=user_id, message="A test question"),
+            jwt_user_id=user_id,
+            idempotency_header=None,
+        )
+        meta = await anext(response.body_iterator)
+        assert '"type": "meta"' in meta
+        assert (await quota.check_access(user_id)).remaining_free_questions == 2
+
+        await response.body_iterator.aclose()
+        assert (await quota.check_access(user_id)).remaining_free_questions == 3
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_numeric_compatibility_stays_in_compare(secure_app, monkeypatch, stream):
+    import json
+
+    async def provider_must_not_run(*args, **kwargs):
+        raise AssertionError("The model must not invent a score")
+
+    monkeypatch.setattr(secure_app["provider"], "chat", provider_must_not_run)
+    monkeypatch.setattr(secure_app["provider"], "stream_chat", provider_must_not_run)
+    user_id = "qa_compatibility_guard"
+    headers = {"Authorization": f"Bearer {make_jwt(user_id)}"}
+    route = "/api/chat/stream" if stream else "/api/chat"
+    result = secure_app["client"].post(
+        route,
+        headers=headers,
+        json={"user_id": user_id, "message": "რამდენი პროცენტით ვეწყობი ამ ადამიანს?"},
+    )
+    assert result.status_code == 200
+    if stream:
+        events = [json.loads(line[6:]) for line in result.text.splitlines() if line.startswith("data: ")]
+        assert [event["type"] for event in events] == ["meta", "delta", "done"]
+        done = events[-1]
+        assert events[1]["content"] == done["response"]
+    else:
+        done = result.json()
+    assert done["model"] == "compatibility-guard"
+    assert "შედარების გვერდზე" in done["response"]
+    assert not any(c.isdecimal() or c == "%" for c in done["response"])

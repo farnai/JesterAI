@@ -18,6 +18,7 @@ class LLMConfig(BaseModel):
     top_p: float = 0.9
     frequency_penalty: float = 0.35
     num_ctx: int = 8192
+    ollama_think: bool | None = None
     timeout_seconds: float = 240.0
 
 
@@ -94,6 +95,8 @@ def load_settings() -> AppSettings:
         llm_data["cloud_base_url"] = os.environ["JESTER_LLM_BASE_URL"]
     if "OLLAMA_BASE_URL" in os.environ:
         llm_data["base_url"] = os.environ["OLLAMA_BASE_URL"]
+    if "JESTER_OLLAMA_THINK" in os.environ:
+        llm_data["ollama_think"] = _parse_bool(os.environ["JESTER_OLLAMA_THINK"])
 
     provider_eff = str(llm_data.get("provider", "ollama")).lower().strip()
     if provider_eff == "gemini":

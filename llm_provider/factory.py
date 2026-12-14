@@ -24,6 +24,7 @@ def get_llm_provider(settings: Any) -> LLMProvider:
             top_p=settings.llm.top_p,
             frequency_penalty=getattr(settings.llm, "frequency_penalty", 0.35),
             num_ctx=getattr(settings.llm, "num_ctx", 8192),
+            think=getattr(settings.llm, "ollama_think", None),
             timeout_seconds=getattr(settings.llm, "timeout_seconds", 240.0),
         )
     if provider_type == "gemini":

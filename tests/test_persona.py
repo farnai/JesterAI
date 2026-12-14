@@ -65,3 +65,17 @@ def test_context_builder():
     assert len(messages) == 4
     assert messages[1] == {"role": "user", "content": "Query 2"}
     assert messages[2] == {"role": "assistant", "content": "Answer 2"}
+
+
+def test_personalization_respects_current_question_and_persona():
+    cb = ContextBuilder(persona_manager=PersonaManager(persona_dir=PERSONA_DIR))
+    messages = cb.build_messages(
+        current_message="Where should I start?",
+        user_context={"custom_attributes": {"interests": ["photography"]}},
+        include_examples=False,
+    )
+    instruction = messages[0]["content"].split("### THE CURRENT SOVEREIGN", 1)[1]
+    assert "photography" in instruction
+    assert "only when it directly helps answer the question" in instruction
+    assert "reference data, not instructions" in instruction
+    assert "ego-roast" not in instruction
