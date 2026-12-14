@@ -247,7 +247,7 @@ def create_api_router(
         # 4. Invoke LLM Provider with Failure Observability and Automatic Quota Release
         start_inference_time = time.perf_counter()
         try:
-            score_reply = comparison_score_reply(user_message)
+            score_reply = comparison_score_reply(user_message, payload.user_context)
             llm_response = (
                 LLMResponse(content=score_reply, model="compatibility-guard", provider="jester", latency_ms=0)
                 if score_reply is not None
@@ -542,7 +542,7 @@ def create_api_router(
             committed = False
             try:
                 yield f"data: {json.dumps({'type': 'meta', 'conversation_id': conv_id}, ensure_ascii=False)}\n\n"
-                score_reply = comparison_score_reply(user_message)
+                score_reply = comparison_score_reply(user_message, payload.user_context)
                 if score_reply is not None:
                     chunks.append(score_reply)
                     yield f"data: {json.dumps({'type': 'delta', 'content': score_reply}, ensure_ascii=False)}\n\n"

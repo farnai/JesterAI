@@ -72,6 +72,11 @@ class PersonaManager:
             for item in forbidden:
                 lines.append(f"- {item}")
 
+        lines.append(
+            "\n### STRICT GEORGIAN ORTHOGRAPHY RULE:\n"
+            "- Write pure, natural Georgian script without mixing Latin or Cyrillic characters inside Georgian words."
+        )
+
         self._cached_prompt = "\n".join(lines)
 
     def reload(self) -> None:

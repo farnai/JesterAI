@@ -94,7 +94,7 @@ class ContextBuilder:
             lines.append(f"- Daily Energy Score: {daily_energy} / 100")
 
         if custom_attrs and isinstance(custom_attrs, dict):
-            handled = {"moon_sign", "ascendant_sign", "element_primary", "modality_primary", "planets", "occupation", "interests", "daily_energy_context", "surface_context"}
+            handled = {"moon_sign", "ascendant_sign", "element_primary", "modality_primary", "planets", "occupation", "current_city", "bio", "interests", "daily_energy_context", "surface_context", "relationship_context"}
 
             if custom_attrs.get("moon_sign"):
                 lines.append(f"- Moon Sign: {_sign_label(custom_attrs['moon_sign'])}")
@@ -118,6 +118,49 @@ class ContextBuilder:
 
             if custom_attrs.get("occupation"):
                 lines.append(f"- Occupation: {str(custom_attrs['occupation']).strip()[:80]}")
+            if custom_attrs.get("current_city"):
+                lines.append(f"- Current City: {str(custom_attrs['current_city']).strip()[:80]}")
+            if custom_attrs.get("bio"):
+                lines.append(f"- Personal Bio: {str(custom_attrs['bio']).strip()[:240]}")
+
+            rel = custom_attrs.get("relationship_context")
+            if isinstance(rel, dict) and rel:
+                rel_parts = []
+                if rel.get("target_name"):
+                    rel_parts.append(f"Person: {str(rel['target_name']).strip()[:80]}")
+                if rel.get("target_occupation"):
+                    rel_parts.append(f"Work: {str(rel['target_occupation']).strip()[:60]}")
+                if rel.get("target_sun_sign"):
+                    rel_parts.append(f"Sun: {_sign_label(rel['target_sun_sign'])}")
+                if rel.get("shared_interests"):
+                    rel_parts.append(
+                        f"Shared Interests: {', '.join(str(x).strip()[:40] for x in rel['shared_interests'][:6])}"
+                    )
+                if rel.get("distinct_interests"):
+                    rel_parts.append(
+                        f"Their Other Interests: {', '.join(str(x).strip()[:40] for x in rel['distinct_interests'][:4])}"
+                    )
+                if isinstance(rel.get("overall_score"), (int, float)):
+                    rel_parts.append(f"Jester Model Compatibility: {int(round(rel['overall_score']))}/100")
+                dims = rel.get("dimensions")
+                if isinstance(dims, dict) and dims:
+                    dim_map = {
+                        "communication": "Communication",
+                        "emotional_harmony": "Emotional Closeness",
+                        "attraction": "Chemistry",
+                        "growth_long_term": "Long-Term Stability",
+                    }
+                    dim_str = ", ".join(
+                        f"{dim_map.get(k, k)} {int(round(v))}/100"
+                        for k, v in dims.items()
+                        if isinstance(v, (int, float))
+                    )
+                    if dim_str:
+                        rel_parts.append(f"Dimensions: {dim_str}")
+                if rel.get("friendship_tag"):
+                    rel_parts.append(f"Friendship Vibe: {str(rel['friendship_tag']).strip()[:60]}")
+                if rel_parts:
+                    lines.append(f"- Bilateral Context (Authorized Only): {' | '.join(rel_parts)}")
 
             interests = custom_attrs.get("interests")
             if isinstance(interests, list) and interests:

@@ -159,6 +159,7 @@ def test_switching_configuration_changes_selected_provider_without_changing_core
     through FastAPI endpoints with ZERO changes to JESTER Core.
     """
     # 1. Run app with MockProvider simulating Ollama
+    monkeypatch.setenv("JESTER_STORAGE_MODE", "memory")
     monkeypatch.setenv("JESTER_PROVIDER", "mock")
     monkeypatch.setenv("JESTER_MODEL", "qwen3.6:latest")
     app1 = create_app()

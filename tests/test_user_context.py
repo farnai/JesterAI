@@ -1,6 +1,7 @@
 from pathlib import Path
 from backend.schemas import UserContext
 from jester_core import ContextBuilder, PersonaManager
+from jester_core.compatibility_guard import comparison_score_reply
 
 
 PERSONA_DIR = Path(__file__).resolve().parent.parent / "persona"
@@ -85,3 +86,31 @@ def test_context_builder_formats_planets_interests_and_blocks_sensitive_keys():
     assert "Other Person: ლუკა" in system_msg
     assert "54.12" not in system_msg
     assert "[1,2,3]" not in system_msg
+
+
+def test_bilateral_relationship_context_and_score_guard():
+    pm = PersonaManager(persona_dir=PERSONA_DIR)
+    cb = ContextBuilder(persona_manager=pm)
+    ctx = UserContext(
+        name="ნინო",
+        zodiac="Taurus",
+        custom_attributes={
+            "current_city": "თბილისი",
+            "bio": "ფოტოგრაფია და საინტერესო დიალოგები",
+            "relationship_context": {
+                "target_name": "ლუკა",
+                "target_sun_sign": "Leo",
+                "shared_interests": ["კინო"],
+                "overall_score": 78,
+                "dimensions": {"communication": 84, "emotional_harmony": 75},
+                "friendship_tag": "ცოცხალი იუმორი",
+            },
+        },
+    )
+    msgs = cb.build_messages("რამდენი პროცენტია თავსებადობა?", user_context=ctx, include_examples=False)
+    sys_txt = msgs[0]["content"]
+    assert "Current City: თბილისი" in sys_txt
+    assert "Jester Model Compatibility: 78/100" in sys_txt
+    assert "Communication 84/100" in sys_txt
+    assert comparison_score_reply("რამდენი პროცენტია თავსებადობა?", user_context=ctx) is None
+    assert comparison_score_reply("რამდენი პროცენტია თავსებადობა?") is not None
